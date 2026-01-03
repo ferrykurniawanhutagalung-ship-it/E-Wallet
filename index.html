@@ -1,0 +1,346 @@
+<?php 
+require_once 'config.php';
+
+// --- 1. IDENTIFIKASI KATEGORI TABUNGAN ---
+$stmt_tab = $pdo->query("SELECT id FROM categories WHERE name = 'Tabungan' LIMIT 1");
+$cat_tabungan_id = $stmt_tab->fetch()['id'] ?? 0;
+
+// --- 2. AMBIL DATA STATISTIK (LOGIKA TERBARU) ---
+// Total Pemasukan
+$total_in = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pemasukan'")->fetch()['total'] ?? 0;
+
+// Total Pengeluaran Murni (Bukan Tabungan)
+$total_out = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pengeluaran' AND t.category_id != $cat_tabungan_id")->fetch()['total'] ?? 0;
+
+// Total Tabungan (Berdiri sendiri)
+$total_savings = $pdo->query("SELECT SUM(amount) as total FROM transactions WHERE category_id = $cat_tabungan_id")->fetch()['total'] ?? 0;
+
+// Sisa Dana = Pemasukan - Pengeluaran (Tabungan tidak memotong saldo utama)
+$saldo = $total_in - $total_out;
+
+// --- 3. AMBIL DATA UNTUK UI ---
+$categories = $pdo->query("SELECT * FROM categories ORDER BY name ASC")->fetchAll();
+$transactions = $pdo->query("SELECT t.*, c.name as category_name, c.type FROM transactions t
+                            JOIN categories c ON t.category_id = c.id
+                            ORDER BY t.date DESC, t.id DESC LIMIT 15")->fetchAll();
+
+// --- 4. DATA UNTUK GRAFIK ---
+$total_weekly_in = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pemasukan' AND t.date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)")->fetch()['total'] ?? 0;
+$total_weekly_out = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pengeluaran' AND t.category_id != $cat_tabungan_id AND t.date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)")->fetch()['total'] ?? 0;
+
+$total_monthly_in = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pemasukan' AND t.date >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH)")->fetch()['total'] ?? 0;
+$total_monthly_out = $pdo->query("SELECT SUM(amount) as total FROM transactions t JOIN categories c ON t.category_id = c.id WHERE c.type = 'pengeluaran' AND t.category_id != $cat_tabungan_id AND t.date >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH)")->fetch()['total'] ?? 0;
+?>
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dompet Ferry - Premium Edition</title>
+    
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#1e40af">
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+        
+        body { 
+            font-family: 'Plus Jakarta Sans', sans-serif; 
+            background-color: #f8fafc;
+            background-image: 
+                radial-gradient(at 0% 0%, rgba(37, 99, 235, 0.15) 0px, transparent 50%),
+                radial-gradient(at 100% 0%, rgba(124, 58, 237, 0.15) 0px, transparent 50%),
+                radial-gradient(at 100% 100%, rgba(244, 63, 94, 0.1) 0px, transparent 50%),
+                radial-gradient(at 0% 100%, rgba(16, 185, 129, 0.15) 0px, transparent 50%);
+            background-attachment: fixed;
+            font-size: 13px;
+        }
+
+        .glass-card {
+            background: rgba(255, 255, 255, 0.7);
+            backdrop-filter: blur(16px) saturate(180%);
+            border: 1px solid rgba(255, 255, 255, 0.5);
+            box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.07);
+        }
+
+        .text-gradient {
+            background: linear-gradient(to right, #1e40af, #7c3aed);
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .tr-row { transition: all 0.3s ease; }
+        .tr-row:hover { 
+            transform: scale(1.02) translateX(8px); 
+            background: rgba(255, 255, 255, 0.9) !important;
+        }
+
+        /* Desain Card Atas Baru */
+        .stat-card {
+            transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+            position: relative;
+            overflow: hidden;
+        }
+        .stat-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+        }
+        .stat-icon-bg {
+            position: absolute;
+            right: -10px;
+            bottom: -10px;
+            opacity: 0.1;
+            transform: rotate(-15deg);
+        }
+    </style>
+</head>
+<body class="antialiased text-slate-900 min-h-screen">
+
+    <div class="p-3 md:p-6 lg:p-10">
+        <div class="max-w-6xl mx-auto">
+            
+            <header class="flex justify-between items-center mb-10">
+                <div>
+                    <h1 class="text-2xl md:text-4xl font-black tracking-tighter">
+                        <span class="text-gradient">Dompet Ferry</span>
+                    </h1>
+                    <p class="text-slate-500 font-bold text-[10px] uppercase tracking-[0.2em] mt-1">Financial Intelligence Dashboard</p>
+                </div>
+                <div class="flex items-center gap-3 glass-card p-1.5 pr-5 rounded-full shadow-lg">
+                    <div class="w-10 h-10 bg-gradient-to-tr from-blue-600 to-indigo-600 rounded-full flex items-center justify-center text-white font-bold shadow-blue-200 shadow-xl">F</div>
+                    <span class="text-xs font-black text-slate-700 uppercase tracking-widest">Ferry</span>
+                </div>
+            </header>
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
+                <div class="stat-card bg-gradient-to-br from-blue-600 to-indigo-800 p-5 rounded-[28px] text-white">
+                    <div class="stat-icon-bg"><i data-lucide="wallet" class="w-20 h-20"></i></div>
+                    <div class="relative z-10">
+                        <p class="text-[10px] opacity-70 font-black uppercase tracking-widest mb-1">Sisa Dana</p>
+                        <p class="text-lg md:text-2xl font-black tracking-tight">Rp <?php echo number_format($saldo, 0, ',', '.'); ?></p>
+                        <div class="mt-2 w-8 h-1 bg-white/30 rounded-full"></div>
+                    </div>
+                </div>
+
+                <div class="stat-card glass-card p-5 rounded-[28px] border-b-4 border-b-emerald-500">
+                    <div class="stat-icon-bg text-emerald-500"><i data-lucide="trending-up" class="w-20 h-20"></i></div>
+                    <div class="relative z-10">
+                        <p class="text-[10px] text-emerald-500 font-black uppercase tracking-widest mb-1">Pemasukan</p>
+                        <p class="text-lg md:text-2xl font-black text-slate-800 tracking-tight">Rp <?php echo number_format($total_in, 0, ',', '.'); ?></p>
+                        <div class="mt-2 w-8 h-1 bg-emerald-500/20 rounded-full"></div>
+                    </div>
+                </div>
+
+                <div class="stat-card glass-card p-5 rounded-[28px] border-b-4 border-b-rose-500">
+                    <div class="stat-icon-bg text-rose-500"><i data-lucide="trending-down" class="w-20 h-20"></i></div>
+                    <div class="relative z-10">
+                        <p class="text-[10px] text-rose-500 font-black uppercase tracking-widest mb-1">Pengeluaran</p>
+                        <p class="text-lg md:text-2xl font-black text-slate-800 tracking-tight">Rp <?php echo number_format($total_out, 0, ',', '.'); ?></p>
+                        <div class="mt-2 w-8 h-1 bg-rose-500/20 rounded-full"></div>
+                    </div>
+                </div>
+
+                <div class="stat-card bg-gradient-to-br from-orange-400 to-rose-500 p-5 rounded-[28px] text-white">
+                    <div class="stat-icon-bg"><i data-lucide="piggy-bank" class="w-20 h-20"></i></div>
+                    <div class="relative z-10">
+                        <p class="text-[10px] opacity-90 font-black uppercase tracking-widest mb-1 italic">Total Tabungan</p>
+                        <p class="text-lg md:text-2xl font-black tracking-tight">Rp <?php echo number_format($total_savings, 0, ',', '.'); ?></p>
+                        <div class="mt-2 w-8 h-1 bg-white/30 rounded-full"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
+                
+                <div class="lg:col-span-4 order-1">
+                    <div class="glass-card p-7 rounded-[35px] sticky top-10">
+                        <h2 class="text-sm font-black text-slate-800 mb-6 flex items-center gap-3 uppercase">
+                            <span class="w-2 h-6 bg-blue-600 rounded-full"></span> Catat Mutasi
+                        </h2>
+                        <form action="proses.php" method="POST" class="space-y-5">
+                            <div>
+                                <label class="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 block ml-1">Nominal (Rp)</label>
+                                <input type="number" name="amount" placeholder="Contoh: 10000" class="w-full p-4 bg-white/50 border border-slate-100 rounded-2xl focus:ring-2 focus:ring-blue-500 outline-none font-black text-slate-700 shadow-inner" inputmode="numeric" oninput="this.value = this.value.replace(/[^0-9]/g, '');" required>
+                            </div>
+                            
+                            <div>
+                                <label class="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 block ml-1">Pilih Kategori</label>
+                                <select name="category_id" class="w-full p-4 bg-white/50 border border-slate-100 rounded-2xl text-xs font-black outline-none focus:ring-2 focus:ring-blue-500 appearance-none shadow-inner cursor-pointer" required>
+                                    <option value="">-- Kategori --</option>
+                                    <?php foreach($categories as $cat): ?>
+                                        <option value="<?php echo $cat['id']; ?>">
+                                            <?php echo ($cat['type'] == 'pemasukan' ? '📈 ' : '📉 ') . $cat['name']; ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div class="grid grid-cols-2 gap-3">
+                                <input type="date" name="date" class="p-4 bg-white/50 border border-slate-100 rounded-2xl text-[10px] font-black outline-none" value="<?php echo date('Y-m-d'); ?>">
+                                <button class="bg-gradient-to-r from-blue-600 to-indigo-600 text-white font-black py-4 rounded-2xl hover:opacity-90 transition-all active:scale-95 text-[10px] uppercase shadow-lg shadow-blue-100">Simpan</button>
+                            </div>
+                            
+                            <textarea name="description" placeholder="Beri catatan singkat..." class="w-full p-4 bg-white/50 border border-slate-100 rounded-2xl text-xs font-medium outline-none focus:ring-2 focus:ring-blue-500 shadow-inner" rows="2"></textarea>
+                        </form>
+                    </div>
+                </div>
+
+                <div class="lg:col-span-8 order-2">
+                    <div class="glass-card p-6 md:p-8 rounded-[40px] min-h-[600px]">
+                        <div class="flex justify-between items-center mb-8 px-2">
+                            <h2 class="text-xl font-black text-slate-800 tracking-tight">Riwayat Mutasi</h2>
+                            <div class="flex gap-2">
+                                <button class="bg-white/50 p-2 px-4 rounded-full text-[10px] font-black uppercase text-blue-600 border border-slate-200">Lihat Semua</button>
+                                <a href="laporan.php" class="bg-white/50 p-2 px-4 rounded-full text-[10px] font-black uppercase text-blue-600 border border-slate-200">Laporan</a>
+                            </div>
+                        </div>
+                        
+                        <div class="space-y-4">
+                            <?php foreach($transactions as $t): ?>
+                            <div class="tr-row flex items-center justify-between p-5 bg-white/40 border border-white/50 rounded-[30px] group shadow-sm">
+                                <div class="flex items-center gap-5">
+                                    <div class="<?php 
+                                        if($t['category_id'] == $cat_tabungan_id) echo 'bg-gradient-to-tr from-orange-400 to-rose-400 shadow-orange-200';
+                                        else echo ($t['type'] == 'pemasukan' ? 'bg-gradient-to-tr from-emerald-400 to-teal-500 shadow-emerald-200' : 'bg-gradient-to-tr from-rose-400 to-pink-500 shadow-rose-200');
+                                    ?> w-12 h-12 rounded-[22px] flex items-center justify-center text-white shadow-xl transition-transform group-hover:rotate-6">
+                                        <i data-lucide="<?php 
+                                            if($t['category_id'] == $cat_tabungan_id) echo 'piggy-bank';
+                                            else echo ($t['type'] == 'pemasukan' ? 'trending-up' : 'trending-down');
+                                        ?>" class="w-5 h-5"></i>
+                                    </div>
+
+                                    <div>
+                                        <p class="font-black text-slate-800 text-sm capitalize mb-1"><?php echo htmlspecialchars($t['description'] ?: $t['category_name']); ?></p>
+                                        <div class="flex items-center gap-3">
+                                            <span class="bg-white/60 text-[8px] font-black px-2 py-0.5 rounded-md uppercase text-slate-500 border border-slate-100"><?php echo $t['category_name']; ?></span>
+                                            <span class="text-[9px] text-slate-400 font-black uppercase"><?php echo date('d M Y', strtotime($t['date'])); ?></span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="flex items-center gap-5">
+                                    <p class="text-sm font-black <?php 
+                                        if($t['category_id'] == $cat_tabungan_id) echo 'text-orange-500';
+                                        else echo ($t['type'] == 'pemasukan' ? 'text-emerald-500' : 'text-slate-800'); 
+                                    ?>">
+                                        <?php 
+                                            if($t['category_id'] == $cat_tabungan_id) echo '• Rp ' . number_format($t['amount'], 0, ',', '.');
+                                            else echo ($t['type'] == 'pemasukan' ? '+ Rp ' : '- Rp ') . number_format($t['amount'], 0, ',', '.');
+                                        ?>
+                                    </p>
+                                    <a href="#" class="p-2 opacity-0 group-hover:opacity-100 bg-rose-50 text-rose-500 rounded-xl hover:bg-rose-600 transition-all shadow-lg" onclick="showDeleteModal(<?php echo $t['id']; ?>)">
+                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                    </a>
+                                </div>
+                            </div>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="lg:col-span-12 order-3">
+                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-10">
+                        <div class="glass-card p-6 rounded-[30px]">
+                            <h3 class="text-lg font-black text-slate-800 mb-4 text-center">Tren Mingguan</h3>
+                            <canvas id="weeklyChart" width="400" height="200"></canvas>
+                        </div>
+                        <div class="glass-card p-6 rounded-[30px]">
+                            <h3 class="text-lg font-black text-slate-800 mb-4 text-center">Tren Bulanan</h3>
+                            <canvas id="monthlyChart" width="400" height="200"></canvas>
+                        </div>
+                        <div class="glass-card p-6 rounded-[30px]">
+                            <h3 class="text-lg font-black text-slate-800 mb-4 text-center text-center">Income vs Expense</h3>
+                            <canvas id="pieChart" width="400" height="200"></canvas>
+                        </div>
+                    </div>
+                </div>
+
+            </div> </div>
+    </div>
+
+    <div id="deleteModal" class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="glass-card p-8 rounded-[30px] max-w-md w-full text-center shadow-2xl">
+            <div class="w-16 h-16 bg-gradient-to-tr from-rose-400 to-pink-500 rounded-full flex items-center justify-center text-white mx-auto mb-6 shadow-xl">
+                <i data-lucide="alert-triangle" class="w-8 h-8"></i>
+            </div>
+            <h3 class="text-xl font-black text-slate-800 mb-4">Konfirmasi Hapus</h3>
+            <p class="text-slate-600 font-medium mb-8">Apakah Anda yakin ingin menghapus data transaksi ini? Tindakan ini tidak dapat dibatalkan.</p>
+            <div class="flex gap-4">
+                <button onclick="hideDeleteModal()" class="flex-1 bg-slate-100 text-slate-700 font-black py-4 rounded-2xl hover:bg-slate-200 transition-all uppercase text-sm shadow-lg">Batal</button>
+                <button id="confirmDeleteBtn" onclick="confirmDelete()" class="flex-1 bg-gradient-to-r from-rose-500 to-pink-600 text-white font-black py-4 rounded-2xl hover:opacity-90 transition-all uppercase text-sm shadow-lg shadow-rose-200">Hapus</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Chart Scripts
+        const weeklyCtx = document.getElementById('weeklyChart').getContext('2d');
+        new Chart(weeklyCtx, {
+            type: 'bar',
+            data: {
+                labels: ['Pemasukan', 'Pengeluaran'],
+                datasets: [{
+                    data: [<?php echo $total_weekly_in; ?>, <?php echo $total_weekly_out; ?>],
+                    backgroundColor: ['rgba(16, 185, 129, 0.8)', 'rgba(244, 63, 94, 0.8)'],
+                    borderColor: ['rgb(16, 185, 129)', 'rgb(244, 63, 94)'],
+                    borderWidth: 1
+                }]
+            },
+            options: { responsive: true, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { callback: function(value) { return 'Rp ' + value.toLocaleString('id-ID'); } } } } }
+        });
+
+        const monthlyCtx = document.getElementById('monthlyChart').getContext('2d');
+        new Chart(monthlyCtx, {
+            type: 'bar',
+            data: {
+                labels: ['Pemasukan', 'Pengeluaran'],
+                datasets: [{
+                    data: [<?php echo $total_monthly_in; ?>, <?php echo $total_monthly_out; ?>],
+                    backgroundColor: ['rgba(16, 185, 129, 0.8)', 'rgba(244, 63, 94, 0.8)'],
+                    borderColor: ['rgb(16, 185, 129)', 'rgb(244, 63, 94)'],
+                    borderWidth: 1
+                }]
+            },
+            options: { responsive: true, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { callback: function(value) { return 'Rp ' + value.toLocaleString('id-ID'); } } } } }
+        });
+
+        const pieCtx = document.getElementById('pieChart').getContext('2d');
+        new Chart(pieCtx, {
+            type: 'pie',
+            data: {
+                labels: ['Pemasukan', 'Pengeluaran'],
+                datasets: [{
+                    data: [<?php echo $total_in; ?>, <?php echo $total_out; ?>],
+                    backgroundColor: ['rgba(16, 185, 129, 0.8)', 'rgba(244, 63, 94, 0.8)'],
+                    borderColor: ['rgb(16, 185, 129)', 'rgb(244, 63, 94)'],
+                    borderWidth: 1
+                }]
+            },
+            options: { responsive: true, plugins: { legend: { position: 'top' } } }
+        });
+
+        // Logic Scripts
+        let deleteId = null;
+        function showDeleteModal(id) {
+            deleteId = id;
+            document.getElementById('deleteModal').classList.remove('hidden');
+        }
+        function hideDeleteModal() {
+            document.getElementById('deleteModal').classList.add('hidden');
+            deleteId = null;
+        }
+        function confirmDelete() {
+            if (deleteId) window.location.href = 'hapus.php?id=' + deleteId;
+        }
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js'); });
+        }
+        lucide.createIcons();
+    </script>
+</body>
+</html>
